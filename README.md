@@ -241,6 +241,254 @@ src/
 
 ---
 
+## Function Call Diagrams
+
+### Initialization Flow
+
+```
+main.ts
+    │
+    └── new Map(options)
+            │
+            ├── this.resize()
+            │       └── requestRender()
+            │
+            ├── this.setupInteractions()
+            │       ├── addEventListener('mousedown', onDragStart)
+            │       ├── addEventListener('mousemove', onDragMove)
+            │       ├── addEventListener('mouseup', onDragEnd)
+            │       └── addEventListener('wheel', onWheel)
+            │
+            └── this.startRenderLoop()
+                    └── requestAnimationFrame(loop)
+                            └── render() ←──────────────────┐
+                                    │                       │
+                                    └── requestAnimationFrame(loop)
+```
+
+### Render Flow
+
+```
+render()
+    │
+    ├── ctx.fillRect()                    # Clear canvas
+    │
+    ├── tileZoom = Math.floor(zoom)       # Integer zoom for tiles
+    │
+    ├── lngLatToPixel(center, tileZoom)   # Get center in pixels
+    │       │
+    │       └── Projection.ts
+    │               ├── lngLatToPoint()
+    │               │       ├── lngToX(lng)      →  (lng + 180) / 360
+    │               │       └── latToY(lat)      →  ln(tan(π/4 + φ/2))
+    │               │
+    │               └── point × (256 × 2^zoom)   →  pixel coordinates
+    │
+    ├── tileLayer.render(ctx, centerPixel, zoom, width, height)
+    │       │
+    │       └── TileLayer.ts
+    │               │
+    │               ├── getVisibleTiles()
+    │               │       │
+    │               │       ├── Calculate viewport bounds in pixels
+    │               │       ├── Convert to tile coordinates
+    │               │       └── Return list of {x, y, z} tiles
+    │               │
+    │               └── for each tile:
+    │                       │
+    │                       ├── loadTile(tile)
+    │                       │       │
+    │                       │       ├── Check cache → return if exists
+    │                       │       │
+    │                       │       ├── Create new Image()
+    │                       │       │
+    │                       │       ├── image.src = getTileUrl(tile)
+    │                       │       │       └── "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+    │                       │       │
+    │                       │       └── onload → requestRender() ←─── triggers re-render
+    │                       │
+    │                       ├── tileToPixel(tile)
+    │                       │       └── {x: tile.x × 256, y: tile.y × 256}
+    │                       │
+    │                       └── ctx.drawImage(image, screenX, screenY)
+    │
+    ├── drawCrosshair()
+    │
+    └── drawDebugInfo()
+```
+
+### Pan (Drag) Flow
+
+```
+mousedown event
+    │
+    └── onDragStart(e)
+            │
+            ├── isDragging = true
+            ├── dragStart = {x: e.clientX, y: e.clientY}
+            └── dragStartCenter = lngLatToPixel(center, zoom)
+
+
+mousemove event
+    │
+    └── onDragMove(e)
+            │
+            ├── if (!isDragging) return
+            │
+            ├── dx = e.clientX - dragStart.x
+            ├── dy = e.clientY - dragStart.y
+            │
+            ├── newCenterPixel = {
+            │       x: dragStartCenter.x - dx,    # subtract: drag right → map goes left
+            │       y: dragStartCenter.y - dy
+            │   }
+            │
+            ├── center = pixelToLngLat(newCenterPixel, zoom)
+            │       │
+            │       └── Projection.ts
+            │               ├── pixel / (256 × 2^zoom)  →  normalized point
+            │               └── pointToLngLat()
+            │                       ├── xToLng(x)  →  x × 360 - 180
+            │                       └── yToLat(y)  →  atan(sinh(π × (1 - 2y)))
+            │
+            ├── Clamp latitude to ±85°
+            ├── Wrap longitude to ±180°
+            │
+            └── requestRender()
+
+
+mouseup event
+    │
+    └── onDragEnd()
+            └── isDragging = false
+```
+
+### Zoom (Wheel) Flow
+
+```
+wheel event
+    │
+    └── onWheel(e)
+            │
+            ├── e.preventDefault()
+            │
+            ├── mouseX = e.clientX - canvas.left
+            ├── mouseY = e.clientY - canvas.top
+            │
+            ├── zoomDelta = e.deltaY > 0 ? -1 : +1     # scroll down = zoom out
+            ├── newZoom = clamp(zoom + zoomDelta, minZoom, maxZoom)
+            │
+            ├── if (newZoom === zoom) return
+            │
+            │   ┌─────────────────────────────────────────────────────┐
+            │   │  GOAL: Keep the point under mouse cursor fixed      │
+            │   └─────────────────────────────────────────────────────┘
+            │
+            ├── Step 1: Get lng/lat under mouse (before zoom)
+            │       │
+            │       ├── centerPixel = lngLatToPixel(center, zoom)
+            │       │
+            │       ├── mousePixel = {
+            │       │       x: centerPixel.x + (mouseX - width/2),
+            │       │       y: centerPixel.y + (mouseY - height/2)
+            │       │   }
+            │       │
+            │       └── mouseLngLat = pixelToLngLat(mousePixel, zoom)
+            │
+            ├── Step 2: Update zoom
+            │       └── zoom = newZoom
+            │
+            ├── Step 3: Get pixel position of that lng/lat at NEW zoom
+            │       └── newMousePixel = lngLatToPixel(mouseLngLat, newZoom)
+            │
+            ├── Step 4: Adjust center so mouse position stays fixed
+            │       │
+            │       ├── newCenterPixel = {
+            │       │       x: newMousePixel.x - (mouseX - width/2),
+            │       │       y: newMousePixel.y - (mouseY - height/2)
+            │       │   }
+            │       │
+            │       └── center = pixelToLngLat(newCenterPixel, newZoom)
+            │
+            ├── Clamp latitude to ±85°
+            │
+            └── requestRender()
+```
+
+### Complete Data Flow
+
+```
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                              USER INTERACTION                                 │
+└──────────────────────────────────────────────────────────────────────────────┘
+                    │                                │
+                    ▼                                ▼
+            ┌──────────────┐                 ┌──────────────┐
+            │  Mouse Drag  │                 │ Mouse Wheel  │
+            └──────────────┘                 └──────────────┘
+                    │                                │
+                    ▼                                ▼
+            ┌──────────────┐                 ┌──────────────┐
+            │ Update center│                 │ Update zoom  │
+            │  (lng/lat)   │                 │ Update center│
+            └──────────────┘                 └──────────────┘
+                    │                                │
+                    └───────────────┬────────────────┘
+                                    ▼
+                           ┌──────────────┐
+                           │requestRender │
+                           └──────────────┘
+                                    │
+                                    ▼
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                               RENDER LOOP                                     │
+└──────────────────────────────────────────────────────────────────────────────┘
+                                    │
+                    ┌───────────────┼───────────────┐
+                    ▼               ▼               ▼
+            ┌──────────────┐ ┌──────────────┐ ┌──────────────┐
+            │   lngLat →   │ │  Calculate   │ │  tileToPixel │
+            │    pixel     │ │visible tiles │ │   → screen   │
+            └──────────────┘ └──────────────┘ └──────────────┘
+                    │               │               │
+                    ▼               ▼               ▼
+            ┌──────────────────────────────────────────────────┐
+            │              Projection.ts                        │
+            │  ┌─────────────────────────────────────────────┐ │
+            │  │  lngToX()     latToY()     xToLng()  yToLat()│ │
+            │  └─────────────────────────────────────────────┘ │
+            └──────────────────────────────────────────────────┘
+                                    │
+                                    ▼
+            ┌──────────────────────────────────────────────────┐
+            │              TileLayer.ts                         │
+            │  ┌─────────────────────────────────────────────┐ │
+            │  │  getVisibleTiles() → loadTile() → render()  │ │
+            │  └─────────────────────────────────────────────┘ │
+            └──────────────────────────────────────────────────┘
+                                    │
+                                    ▼
+                    ┌───────────────┴───────────────┐
+                    ▼                               ▼
+            ┌──────────────┐                ┌──────────────┐
+            │    Cache     │                │  Tile Server │
+            │    (Map)     │                │   (HTTP)     │
+            └──────────────┘                └──────────────┘
+                    │                               │
+                    └───────────────┬───────────────┘
+                                    ▼
+                           ┌──────────────┐
+                           │ ctx.drawImage│
+                           └──────────────┘
+                                    │
+                                    ▼
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                               CANVAS OUTPUT                                   │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
 ## Key Formulas Reference
 
 | Operation | Formula |
