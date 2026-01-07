@@ -5,6 +5,8 @@ import {
   type Point,
 } from './Projection.ts';
 import { TileLayer } from './TileLayer.ts';
+import { Attribution, type AttributionOptions } from './Attribution.ts';
+import { Marker, type MarkerOptions } from './Marker.ts';
 
 export interface MapOptions {
   container: HTMLCanvasElement;
@@ -12,6 +14,7 @@ export interface MapOptions {
   zoom?: number;
   minZoom?: number;
   maxZoom?: number;
+  attribution?: AttributionOptions | false;
 }
 
 /**
@@ -23,6 +26,8 @@ export class Map {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
   private tileLayer: TileLayer;
+  private attribution: Attribution | null;
+  private markers: Marker[] = [];
 
   // Map state
   private center: LngLat;
@@ -39,6 +44,14 @@ export class Map {
   private needsRender = true;
   private rafId: number | null = null;
 
+  // Animation state
+  private targetZoom: number;
+  private isAnimating = false;
+  private zoomAnchor: Point = { x: 0, y: 0 }; // Mouse position during zoom
+  private zoomAnchorLngLat: LngLat = { lng: 0, lat: 0 }; // LngLat to keep anchored
+  private readonly ZOOM_ANIMATION_SPEED = 0.15; // Easing factor (0-1)
+  private readonly ZOOM_SNAP_THRESHOLD = 0.001; // Snap when this close to target
+
   constructor(options: MapOptions) {
     this.canvas = options.container;
     this.ctx = this.canvas.getContext('2d')!;
@@ -46,6 +59,7 @@ export class Map {
     // Initialize map state
     this.center = options.center ?? { lng: 0, lat: 0 };
     this.zoom = options.zoom ?? 2;
+    this.targetZoom = this.zoom;
     this.minZoom = options.minZoom ?? 0;
     this.maxZoom = options.maxZoom ?? 19;
 
@@ -53,6 +67,11 @@ export class Map {
     this.tileLayer = new TileLayer(undefined, () => {
       this.requestRender();
     });
+
+    // Create attribution (unless explicitly disabled)
+    this.attribution = options.attribution === false
+      ? null
+      : new Attribution(options.attribution);
 
     // Set up canvas
     this.resize();
@@ -91,6 +110,11 @@ export class Map {
    */
   private startRenderLoop(): void {
     const loop = () => {
+      // Update zoom animation
+      if (this.isAnimating) {
+        this.updateZoomAnimation();
+      }
+
       if (this.needsRender) {
         this.render();
         this.needsRender = false;
@@ -98,6 +122,41 @@ export class Map {
       this.rafId = requestAnimationFrame(loop);
     };
     loop();
+  }
+
+  /**
+   * Update zoom animation each frame
+   */
+  private updateZoomAnimation(): void {
+    const diff = this.targetZoom - this.zoom;
+
+    // Snap to target if close enough
+    if (Math.abs(diff) < this.ZOOM_SNAP_THRESHOLD) {
+      this.zoom = this.targetZoom;
+      this.isAnimating = false;
+    } else {
+      // Ease toward target
+      this.zoom += diff * this.ZOOM_ANIMATION_SPEED;
+    }
+
+    // Keep the anchor point fixed during zoom animation
+    const width = this.canvas.clientWidth;
+    const height = this.canvas.clientHeight;
+
+    // Get where the anchor lng/lat is now at the current zoom
+    const anchorPixel = lngLatToPixel(this.zoomAnchorLngLat, this.zoom);
+
+    // Adjust center so anchor stays at the same screen position
+    const newCenterPixel: Point = {
+      x: anchorPixel.x - (this.zoomAnchor.x - width / 2),
+      y: anchorPixel.y - (this.zoomAnchor.y - height / 2),
+    };
+    this.center = pixelToLngLat(newCenterPixel, this.zoom);
+
+    // Clamp latitude
+    this.center.lat = Math.max(-85, Math.min(85, this.center.lat));
+
+    this.requestRender();
   }
 
   /**
@@ -117,14 +176,22 @@ export class Map {
     // Get center in pixel coordinates at the tile zoom level
     const centerPixel = lngLatToPixel(this.center, tileZoom);
 
-    // Render tile layer
-    this.tileLayer.render(this.ctx, centerPixel, tileZoom, width, height);
+    // Render tile layer (pass both tileZoom and displayZoom for smooth scaling)
+    this.tileLayer.render(this.ctx, centerPixel, tileZoom, this.zoom, width, height);
 
     // Draw crosshair at center (for debugging)
     this.drawCrosshair(width, height);
 
     // Draw debug info
     this.drawDebugInfo(width, height);
+
+    // Draw markers
+    for (const marker of this.markers) {
+      marker.render(this.ctx, centerPixel, this.zoom, width, height);
+    }
+
+    // Draw attribution (on top of everything)
+    this.attribution?.render(this.ctx, width, height);
   }
 
   /**
@@ -232,43 +299,34 @@ export class Map {
 
     // Get mouse position relative to canvas
     const rect = this.canvas.getBoundingClientRect();
-    const mouseX = e.clientX - rect.left;
-    const mouseY = e.clientY - rect.top;
+    this.zoomAnchor = {
+      x: e.clientX - rect.left,
+      y: e.clientY - rect.top,
+    };
 
     // Calculate zoom delta (step by 1 for integer zoom levels)
     const zoomDelta = e.deltaY > 0 ? -1 : 1;
-    const newZoom = Math.max(this.minZoom, Math.min(this.maxZoom, this.zoom + zoomDelta));
+    const newTargetZoom = Math.max(
+      this.minZoom,
+      Math.min(this.maxZoom, this.targetZoom + zoomDelta)
+    );
 
-    if (newZoom === this.zoom) return;
+    if (newTargetZoom === this.targetZoom) return;
 
-    // Zoom toward mouse position
-    // 1. Get the lng/lat under the mouse before zoom
+    // Store the lng/lat under the mouse to keep it anchored during animation
     const width = this.canvas.clientWidth;
     const height = this.canvas.clientHeight;
     const centerPixel = lngLatToPixel(this.center, this.zoom);
 
     const mousePixel: Point = {
-      x: centerPixel.x + (mouseX - width / 2),
-      y: centerPixel.y + (mouseY - height / 2),
+      x: centerPixel.x + (this.zoomAnchor.x - width / 2),
+      y: centerPixel.y + (this.zoomAnchor.y - height / 2),
     };
-    const mouseLngLat = pixelToLngLat(mousePixel, this.zoom);
+    this.zoomAnchorLngLat = pixelToLngLat(mousePixel, this.zoom);
 
-    // 2. Update zoom (integer only)
-    this.zoom = newZoom;
-
-    // 3. Get the pixel position of that lng/lat at new zoom
-    const newMousePixel = lngLatToPixel(mouseLngLat, this.zoom);
-
-    // 4. Adjust center so the mouse position stays fixed
-    const newCenterPixel: Point = {
-      x: newMousePixel.x - (mouseX - width / 2),
-      y: newMousePixel.y - (mouseY - height / 2),
-    };
-    this.center = pixelToLngLat(newCenterPixel, this.zoom);
-
-    // Clamp latitude
-    this.center.lat = Math.max(-85, Math.min(85, this.center.lat));
-
+    // Set target zoom (animation will happen in render loop)
+    this.targetZoom = newTargetZoom;
+    this.isAnimating = true;
     this.requestRender();
   }
 
@@ -281,10 +339,27 @@ export class Map {
   }
 
   /**
-   * Set zoom level
+   * Set zoom level (instant, no animation)
    */
   setZoom(zoom: number): void {
     this.zoom = Math.max(this.minZoom, Math.min(this.maxZoom, zoom));
+    this.targetZoom = this.zoom;
+    this.isAnimating = false;
+    this.requestRender();
+  }
+
+  /**
+   * Animate zoom to a target level
+   */
+  zoomTo(zoom: number): void {
+    this.targetZoom = Math.max(this.minZoom, Math.min(this.maxZoom, zoom));
+    // Use center as anchor for programmatic zoom
+    this.zoomAnchor = {
+      x: this.canvas.clientWidth / 2,
+      y: this.canvas.clientHeight / 2,
+    };
+    this.zoomAnchorLngLat = { ...this.center };
+    this.isAnimating = true;
     this.requestRender();
   }
 
@@ -300,6 +375,51 @@ export class Map {
    */
   getZoom(): number {
     return this.zoom;
+  }
+
+  /**
+   * Get attribution control (for customization)
+   */
+  getAttribution(): Attribution | null {
+    return this.attribution;
+  }
+
+  /**
+   * Add a marker to the map
+   */
+  addMarker(options: MarkerOptions): Marker {
+    const marker = new Marker(options, () => this.requestRender());
+    this.markers.push(marker);
+    this.requestRender();
+    return marker;
+  }
+
+  /**
+   * Remove a marker from the map
+   */
+  removeMarker(marker: Marker): boolean {
+    const index = this.markers.indexOf(marker);
+    if (index !== -1) {
+      this.markers.splice(index, 1);
+      this.requestRender();
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Get all markers
+   */
+  getMarkers(): Marker[] {
+    return [...this.markers];
+  }
+
+  /**
+   * Remove all markers
+   */
+  clearMarkers(): void {
+    this.markers = [];
+    this.requestRender();
   }
 
   /**

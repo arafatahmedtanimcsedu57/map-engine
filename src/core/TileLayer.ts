@@ -133,16 +133,29 @@ export class TileLayer {
 
   /**
    * Render visible tiles to the canvas
+   *
+   * @param ctx - Canvas rendering context
+   * @param centerPixel - Center of viewport in pixel coordinates (at tileZoom level)
+   * @param tileZoom - Integer zoom level for fetching tiles
+   * @param displayZoom - Fractional zoom level for scaling (for smooth zoom animation)
+   * @param viewportWidth - Viewport width in pixels
+   * @param viewportHeight - Viewport height in pixels
    */
   render(
     ctx: CanvasRenderingContext2D,
     centerPixel: Point,
-    zoom: number,
+    tileZoom: number,
+    displayZoom: number,
     viewportWidth: number,
     viewportHeight: number
   ): void {
-    const tiles = this.getVisibleTiles(centerPixel, zoom, viewportWidth, viewportHeight);
-    const numTiles = Math.pow(2, zoom);
+    const tiles = this.getVisibleTiles(centerPixel, tileZoom, viewportWidth, viewportHeight);
+    const numTiles = Math.pow(2, tileZoom);
+
+    // Calculate scale factor for fractional zoom
+    // When displayZoom is 5.3 and tileZoom is 5, scale = 2^0.3 ≈ 1.23
+    const scale = Math.pow(2, displayZoom - tileZoom);
+    const scaledTileSize = TILE_SIZE * scale;
 
     // Calculate viewport offset (top-left corner in pixel coordinates)
     const offsetX = centerPixel.x - viewportWidth / 2;
@@ -156,23 +169,25 @@ export class TileLayer {
       // Handle horizontal wrapping
       // We need to calculate the actual screen position considering wrapping
       const worldWidth = numTiles * TILE_SIZE;
-      let screenX = tilePixel.x - offsetX;
+      let tileWorldX = tilePixel.x;
 
-      // Wrap tiles that are off-screen due to world wrapping
-      while (screenX < -TILE_SIZE) screenX += worldWidth;
-      while (screenX > viewportWidth) screenX -= worldWidth;
+      // Wrap tile position to be near the viewport
+      while (tileWorldX - offsetX < -TILE_SIZE) tileWorldX += worldWidth;
+      while (tileWorldX - offsetX > viewportWidth) tileWorldX -= worldWidth;
 
-      const screenY = tilePixel.y - offsetY;
+      // Apply scale to screen position
+      const screenX = (tileWorldX - offsetX) * scale;
+      const screenY = (tilePixel.y - offsetY) * scale;
 
       // Only draw if tile is loaded
       if (cachedTile.state === 'loaded') {
-        ctx.drawImage(cachedTile.image, screenX, screenY, TILE_SIZE, TILE_SIZE);
+        ctx.drawImage(cachedTile.image, screenX, screenY, scaledTileSize, scaledTileSize);
       } else {
         // Draw placeholder for loading tiles
         ctx.fillStyle = '#2a2a4a';
-        ctx.fillRect(screenX, screenY, TILE_SIZE, TILE_SIZE);
+        ctx.fillRect(screenX, screenY, scaledTileSize, scaledTileSize);
         ctx.strokeStyle = '#3a3a5a';
-        ctx.strokeRect(screenX, screenY, TILE_SIZE, TILE_SIZE);
+        ctx.strokeRect(screenX, screenY, scaledTileSize, scaledTileSize);
       }
     }
   }

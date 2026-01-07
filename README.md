@@ -9,11 +9,60 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:5173` in your browser.
+Open `http://localhost:5173` in your browser. You'll see a map centered on Dhaka with a marker.
 
 **Controls:**
 - **Pan**: Click and drag
 - **Zoom**: Scroll wheel (zooms toward cursor position)
+
+**Attribution:**
+
+The map displays `© OpenStreetMap contributors` by default (required by OSM).
+
+```typescript
+// Custom attribution
+new Map({
+  container: canvas,
+  attribution: {
+    text: '© MyCompany | © OpenStreetMap',
+    position: 'bottom-left'  // 'bottom-right' | 'top-left' | 'top-right'
+  }
+});
+
+// Disable attribution (not recommended)
+new Map({ container: canvas, attribution: false });
+
+// Modify at runtime
+map.getAttribution()?.setText('Updated attribution');
+```
+
+**Markers:**
+
+Add points of interest to the map:
+
+```typescript
+// Add a marker
+const marker = map.addMarker({
+  position: { lng: 90.4125, lat: 23.8103 },  // Dhaka
+  label: 'Dhaka',
+  color: '#e74c3c',      // Optional: marker color
+  radius: 8,             // Optional: marker size
+});
+
+// Update marker
+marker.setPosition({ lng: 90.5, lat: 23.9 });
+marker.setLabel('New Label');
+marker.setVisible(false);
+
+// Remove marker
+map.removeMarker(marker);
+
+// Get all markers
+const markers = map.getMarkers();
+
+// Clear all markers
+map.clearMarkers();
+```
 
 ---
 
@@ -201,16 +250,19 @@ We subtract because dragging right should move the map left (revealing content t
 
 ### Zooming (Scroll)
 
-Zoom toward the mouse cursor:
+Zoom is **animated** for a smooth, fluid experience:
 
-1. Get the geographic position under the mouse
-2. Change zoom level
-3. Recalculate where that geographic position is now (in pixels)
-4. Adjust center so the mouse position stays fixed
+1. Get the geographic position under the mouse (anchor point)
+2. Set `targetZoom` to the destination zoom level
+3. Each frame, ease `zoom` toward `targetZoom`: `zoom += (target - zoom) * 0.15`
+4. Scale tiles by `2^(displayZoom - tileZoom)` for fractional zoom levels
+5. Continuously adjust center so the anchor stays fixed under the mouse
 
 ```
-Before zoom:  Mouse is over New York
-After zoom:   New York should still be under the mouse
+Before zoom:  Mouse is over New York, zoom = 5
+Animation:    zoom smoothly transitions 5.0 → 5.15 → 5.28 → ... → 6.0
+              Tiles from zoom 5 are scaled up during transition
+After zoom:   New York is still under the mouse, zoom = 6
 ```
 
 ---
@@ -231,10 +283,29 @@ src/
 │   │   ├── getVisibleTiles()  - Calculate visible tile range
 │   │   └── render()           - Draw tiles to canvas
 │   │
+│   ├── Attribution.ts  # Attribution overlay
+│   │   ├── render()           - Draw attribution text
+│   │   ├── setText()          - Update attribution text
+│   │   ├── setVisible()       - Show/hide attribution
+│   │   └── setPosition()      - Change corner position
+│   │
+│   ├── Marker.ts       # Map markers
+│   │   ├── render()           - Draw marker on canvas
+│   │   ├── setPosition()      - Update marker location
+│   │   ├── setLabel()         - Set marker label
+│   │   ├── setVisible()       - Show/hide marker
+│   │   └── containsPoint()    - Hit detection
+│   │
 │   └── Map.ts          # Main orchestrator
 │       ├── render()           - Main render loop
+│       ├── updateZoomAnimation() - Smooth zoom easing
 │       ├── onDragStart/Move/End() - Pan handling
-│       └── onWheel()          - Zoom handling
+│       ├── onWheel()          - Zoom handling (sets targetZoom)
+│       ├── zoomTo()           - Programmatic animated zoom
+│       ├── getAttribution()   - Access attribution control
+│       ├── addMarker()        - Add marker to map
+│       ├── removeMarker()     - Remove marker from map
+│       └── clearMarkers()     - Remove all markers
 │
 └── main.ts             # Entry point
 ```
@@ -269,6 +340,19 @@ main.ts
 ### Render Flow
 
 ```
+startRenderLoop()
+    │
+    └── loop() (runs every frame via requestAnimationFrame)
+            │
+            ├── if (isAnimating)
+            │       └── updateZoomAnimation()    # Smooth zoom easing
+            │
+            ├── if (needsRender)
+            │       └── render()
+            │
+            └── requestAnimationFrame(loop)
+
+
 render()
     │
     ├── ctx.fillRect()                    # Clear canvas
@@ -284,9 +368,14 @@ render()
     │               │
     │               └── point × (256 × 2^zoom)   →  pixel coordinates
     │
-    ├── tileLayer.render(ctx, centerPixel, zoom, width, height)
+    ├── tileLayer.render(ctx, centerPixel, tileZoom, displayZoom, width, height)
+    │       │                                      ↑
+    │       │                        fractional zoom for smooth scaling
     │       │
     │       └── TileLayer.ts
+    │               │
+    │               ├── scale = 2^(displayZoom - tileZoom)
+    │               ├── scaledTileSize = 256 * scale
     │               │
     │               ├── getVisibleTiles()
     │               │       │
@@ -310,11 +399,18 @@ render()
     │                       ├── tileToPixel(tile)
     │                       │       └── {x: tile.x × 256, y: tile.y × 256}
     │                       │
-    │                       └── ctx.drawImage(image, screenX, screenY)
+    │                       └── ctx.drawImage(image, screenX, screenY, scaledTileSize, scaledTileSize)
+    │                                                                  ↑
+    │                                                  tiles scaled for fractional zoom
     │
     ├── drawCrosshair()
     │
-    └── drawDebugInfo()
+    ├── drawDebugInfo()
+    │
+    ├── for each marker:
+    │       └── marker.render()        # Draw markers on map
+    │
+    └── attribution.render()           # Draw "© OpenStreetMap contributors"
 ```
 
 ### Pan (Drag) Flow
@@ -372,47 +468,57 @@ wheel event
             │
             ├── e.preventDefault()
             │
-            ├── mouseX = e.clientX - canvas.left
-            ├── mouseY = e.clientY - canvas.top
+            ├── zoomAnchor = {x: mouseX, y: mouseY}   # Store mouse position
             │
-            ├── zoomDelta = e.deltaY > 0 ? -1 : +1     # scroll down = zoom out
-            ├── newZoom = clamp(zoom + zoomDelta, minZoom, maxZoom)
+            ├── zoomDelta = e.deltaY > 0 ? -1 : +1   # scroll down = zoom out
+            ├── newTargetZoom = clamp(targetZoom + zoomDelta, minZoom, maxZoom)
             │
-            ├── if (newZoom === zoom) return
+            ├── if (newTargetZoom === targetZoom) return
             │
-            │   ┌─────────────────────────────────────────────────────┐
-            │   │  GOAL: Keep the point under mouse cursor fixed      │
-            │   └─────────────────────────────────────────────────────┘
-            │
-            ├── Step 1: Get lng/lat under mouse (before zoom)
+            ├── Store anchor point as lng/lat (to keep fixed during animation)
             │       │
             │       ├── centerPixel = lngLatToPixel(center, zoom)
-            │       │
-            │       ├── mousePixel = {
-            │       │       x: centerPixel.x + (mouseX - width/2),
-            │       │       y: centerPixel.y + (mouseY - height/2)
-            │       │   }
-            │       │
-            │       └── mouseLngLat = pixelToLngLat(mousePixel, zoom)
+            │       ├── mousePixel = centerPixel + (zoomAnchor - viewport/2)
+            │       └── zoomAnchorLngLat = pixelToLngLat(mousePixel, zoom)
             │
-            ├── Step 2: Update zoom
-            │       └── zoom = newZoom
-            │
-            ├── Step 3: Get pixel position of that lng/lat at NEW zoom
-            │       └── newMousePixel = lngLatToPixel(mouseLngLat, newZoom)
-            │
-            ├── Step 4: Adjust center so mouse position stays fixed
-            │       │
-            │       ├── newCenterPixel = {
-            │       │       x: newMousePixel.x - (mouseX - width/2),
-            │       │       y: newMousePixel.y - (mouseY - height/2)
-            │       │   }
-            │       │
-            │       └── center = pixelToLngLat(newCenterPixel, newZoom)
-            │
-            ├── Clamp latitude to ±85°
+            ├── targetZoom = newTargetZoom
+            ├── isAnimating = true
             │
             └── requestRender()
+
+
+Animation Loop (runs every frame while isAnimating)
+    │
+    └── updateZoomAnimation()
+            │
+            ├── diff = targetZoom - zoom
+            │
+            ├── if (|diff| < 0.001)
+            │       ├── zoom = targetZoom        # Snap to target
+            │       └── isAnimating = false
+            │   else
+            │       └── zoom += diff * 0.15      # Ease toward target
+            │
+            ├── Keep anchor point fixed on screen:
+            │       │
+            │       ├── anchorPixel = lngLatToPixel(zoomAnchorLngLat, zoom)
+            │       │
+            │       ├── newCenterPixel = anchorPixel - (zoomAnchor - viewport/2)
+            │       │
+            │       └── center = pixelToLngLat(newCenterPixel, zoom)
+            │
+            └── requestRender()
+
+
+Render (fractional zoom support)
+    │
+    ├── tileZoom = floor(zoom)           # Integer zoom for tile fetching
+    │
+    ├── scale = 2^(zoom - tileZoom)      # e.g., zoom=5.3 → scale=1.23
+    │
+    └── tileLayer.render(..., tileZoom, zoom, ...)
+            │
+            └── Draw tiles at scaledTileSize = 256 * scale
 ```
 
 ### Complete Data Flow
@@ -501,6 +607,8 @@ wheel event
 | Point → Pixel | `x × 256 × 2^z, y × 256 × 2^z` |
 | Tiles at zoom z | `2^z × 2^z` |
 | Pixels at zoom z | `256 × 2^z` |
+| Zoom animation easing | `zoom += (targetZoom - zoom) × 0.15` |
+| Fractional tile scale | `2^(displayZoom - tileZoom)` |
 
 ---
 
@@ -508,12 +616,12 @@ wheel event
 
 This is a minimal implementation for learning. Production map libraries also handle:
 
-- [ ] Smooth zoom animation (fractional zoom with tile scaling)
+- [x] Smooth zoom animation (fractional zoom with tile scaling)
+- [x] Markers and overlays
 - [ ] Touch gestures (pinch zoom, two-finger pan)
 - [ ] Tile loading priority (center tiles first)
 - [ ] Lower-zoom fallback (show z-1 tiles while z loads)
 - [ ] Vector tiles (data instead of images)
-- [ ] Markers and overlays
 - [ ] GeoJSON rendering
 - [ ] Retina/HiDPI support
 - [ ] Rotation and pitch (3D)
@@ -525,6 +633,7 @@ This is a minimal implementation for learning. Production map libraries also han
 - [Slippy Map Tilenames](https://wiki.openstreetmap.org/wiki/Slippy_map_tilenames) - Tile coordinate math
 - [Web Mercator Projection](https://en.wikipedia.org/wiki/Web_Mercator_projection) - Projection details
 - [OpenStreetMap Tile Servers](https://wiki.openstreetmap.org/wiki/Tile_servers) - Free tile sources
+- [OSM Attribution Guidelines](https://wiki.openstreetmap.org/wiki/Attribution) - Required attribution for OSM tiles
 
 ---
 
